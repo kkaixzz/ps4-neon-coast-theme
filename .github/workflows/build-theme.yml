@@ -1,0 +1,122 @@
+name: Build PS4 theme
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-theme.yml"
+      - "tools/**"
+      - "Neon Coast Loop.mp4"
+  workflow_dispatch:
+    inputs:
+      frames:
+        description: "Animated-background frames (max 24 at 960x540, 48 at 640x360)"
+        default: "24"
+      size:
+        description: "Animated-background size: 960x540, 1280x720 or 640x360"
+        default: "960x540"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-theme
+  cancel-in-progress: true
+
+env:
+  # Pinned third-party sources (public GitHub repos)
+  UTC_REF: aa595aa6cda8e906c7f21086b829a6b23223784e   # Imxnxl/PS4-Ultimate-Theme-Creator (MIT): RAF scene / DDS / theme.xml code
+  LOP_REF: 643477263b2644e0803e0f58b8726ea4e3f3b7d4   # maxton/LibOrbisPkg (LGPL-3): PkgTool.Core
+  RELEASE_TAG: theme-v1
+  PKG_NAME: Neon-Coast-Theme.pkg
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg and numpy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install numpy
+          ffmpeg -version | head -n 1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Fetch pinned third-party sources
+        run: |
+          git clone https://github.com/Imxnxl/PS4-Ultimate-Theme-Creator.git "$RUNNER_TEMP/utc"
+          git -C "$RUNNER_TEMP/utc" checkout "$UTC_REF"
+          git clone https://github.com/maxton/LibOrbisPkg.git "$RUNNER_TEMP/lop"
+          git -C "$RUNNER_TEMP/lop" checkout "$LOP_REF"
+
+      - name: Patch and build PkgTool.Core
+        run: |
+          python tools/patch_liborbispkg.py "$RUNNER_TEMP/lop"
+          dotnet publish "$RUNNER_TEMP/lop/PkgTool.Core/PkgTool.Core.csproj" -c Release -o "$RUNNER_TEMP/pkgtool"
+          ls -l "$RUNNER_TEMP/pkgtool" | head -n 40
+          DLL=$(ls "$RUNNER_TEMP"/pkgtool/PkgTool*.dll | head -n 1)
+          echo "PKGTOOL=dotnet $DLL" >> "$GITHUB_ENV"
+          echo "UTC_DIR=$RUNNER_TEMP/utc" >> "$GITHUB_ENV"
+          dotnet "$DLL" version
+
+      - name: Build theme package (video -> RAF scene -> .pkg)
+        env:
+          THEME_FRAMES: ${{ inputs.frames }}
+          THEME_SIZE: ${{ inputs.size }}
+          THEME_PKG_NAME: ${{ env.PKG_NAME }}
+        run: python tools/build_theme.py
+
+      - name: Inspect package
+        continue-on-error: true
+        run: |
+          P="build/out/$PKG_NAME"
+          ls -l "$P"
+          xxd -l 160 "$P"
+          $PKGTOOL pkg_listentries "$P"
+          $PKGTOOL pkg_validate "$P" || true
+          rm -rf build/extract
+          $PKGTOOL pkg_extract --verbose --passcode fake "$P" build/extract
+          echo "--- files inside the package image ---"
+          (cd build/extract && find . -type f | sort)
+          echo "--- diff against the content tree (empty = identical) ---"
+          diff <(cd build/content && find . -type f | sort) <(cd build/extract && find . -type f | sort) && echo identical
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neon-coast-theme-pkg
+          path: |
+            build/out/${{ env.PKG_NAME }}
+            build/out/build-info.json
+          if-no-files-found: error
+
+      - name: Publish to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          PS4 **dynamic theme** package for GoldHEN (fake-signed homebrew pkg), no music.
+
+          Download `Neon-Coast-Theme.pkg`, copy it to a USB stick (or install it with GoldHEN's package installer), then apply it under Settings > Themes > Selection > Installed.
+
+          Built by the `Build PS4 theme` workflow from `Neon Coast Loop.mp4`. Not tested on a real console by the author of the workflow.
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --title "Neon Coast theme" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" --title "Neon Coast theme" --notes-file release-notes.md --target "$GITHUB_SHA"
+          fi
+          gh release upload "$RELEASE_TAG" "build/out/$PKG_NAME" --clobber
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$PKG_NAME"
+          echo "Release page: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG"
+          echo "Direct download: $URL"
+          echo "- download: $URL" >> "$GITHUB_STEP_SUMMARY"
